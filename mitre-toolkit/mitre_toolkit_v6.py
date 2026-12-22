@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-mitre_toolkit_v4.py
+mitre_toolkit_v6.py
 --------------------------------------------------------------------
 MITRE ATT&CK Tactic Launcher for Kali / Parrot / other pentest distros
 (OSCP lab / CTF use)
@@ -30,7 +30,9 @@ see SessionLogger._redact_argv(). v4: that redaction is now tool-aware
 -- msfvenom's "-p" (payload module, e.g. "-p windows/meterpreter/
 reverse_tcp") is no longer mistaken for a password flag and masked,
 which previously corrupted exactly the report data this log exists
-to preserve.
+to preserve. v5: redaction also covers "user:pass@host" / URL-userinfo
+credentials (the documented Impacket target format used to be logged in
+PLAINTEXT) and no longer masks nmap's -p/-Pn or scp's -P (ports).
 
 Design notes
 ------------
@@ -70,26 +72,49 @@ this GUI as root, and os.chroot() alone is NOT a security sandbox --
 a root process can trivially escape a plain chroot. It exists here as
 a convenience for running a tool against a different filesystem layout
 (e.g. a 32-bit or legacy toolchain), not as isolation/containment.
+
+v6: UI/UX pass -- one consistent dark theme across every widget (ttk.Style
+plus direct coloring of the plain Tk widgets ttk can't style: the tool
+list, the embedded terminal, and the File/Set-Terminal/Set-Chroot/Target-
+List dialogs), a header bar with at-a-glance distro/terminal/queue
+status, a per-tab tool search box, grouped + tooltipped action buttons,
+and a running-indicator on any tab with a live embedded session so you
+don't have to click through all 14 tabs to see what's still going. Also
+fixes two correctness bugs found auditing v5: the malformed-target hint
+rejected a bare IPv6 address (leading ":", e.g. "::1"), and a chroot
+launch could substitute a HOST-resolved alt-binary name (e.g.
+impacket-psexec, found via the host's $PATH) into argv[0] even though
+the chroot's own filesystem -- not the host's -- is what actually has
+to contain that binary, which could point the chrooted command at a
+name that doesn't exist inside it. Buttons that are guaranteed to fail
+(Launch in External Terminal with no terminal configured; the embedded-
+terminal actions with pyte/pty unavailable) are now disabled instead of
+left clickable into an error dialog every time.
 """
 
 import ast
+import codecs        # v5 NEW: incremental UTF-8 decoder for the pty stream
+import functools
 import json
 import os
 import platform
 import queue
 import re
+import select        # v5 NEW: reader thread / writer poll the pty with timeouts
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time          # v5 NEW: progress-based deadline in TerminalSession.send_keys
 import tkinter as tk
 import tkinter.font as tkfont
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from ipaddress import ip_network, AddressValueError
+from itertools import islice
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -108,17 +133,19 @@ try:
 except ImportError:
     Image = ImageDraw = ImageFont = None
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "6.0.0"
 APP_TITLE = f"MITRE ATT&CK Toolkit Launcher v{APP_VERSION}"
 LOG_DIR = Path.home() / "mitre_toolkit_sessions"
 SNAPSHOT_DIR = LOG_DIR / "snapshots"
 REPORT_DIR = LOG_DIR / "reports"
-CONFIG_PATH = Path.home() / ".mitre_toolkit_v4.json"
-# v4: config filename bumped alongside the script version, same as the
-# v1 -> v2 -> v3 bumps. load_config() falls back through v3's, v2's and
-# v1's paths so an existing install's saved terminal/chroot settings
+CONFIG_PATH = Path.home() / ".mitre_toolkit_v6.json"
+# v6: config filename bumped alongside the script version, same as every
+# prior bump. load_config() falls back through v5's, v4's, v3's, v2's
+# and v1's paths so an existing install's saved terminal/chroot settings
 # aren't dropped.
 LEGACY_CONFIG_PATHS = [
+    Path.home() / ".mitre_toolkit_v5.json",
+    Path.home() / ".mitre_toolkit_v4.json",
     Path.home() / ".mitre_toolkit_v3.json",
     Path.home() / ".mitre_toolkit_v2.json",
     Path.home() / ".mitre_toolkit_v1.json",
@@ -129,6 +156,77 @@ TERM_ROWS = 28      # cells, before the pane's own <Configure> handler (see
                      # ToolkitApp._build_tactic_tab) measures its real size.
 SCROLLBACK_LINES = 2000   # pyte.HistoryScreen history size (v3: scrollback)
 MAX_QUEUE_TARGETS = 1024  # sanity cap when a CIDR expands to many hosts
+
+# ---------------------------------------------------------------------------
+# v6 NEW: visual theme -- one palette, applied through ttk.Style, so every
+# widget (notebook, buttons, frames, the tool list, status badges) reads as
+# one consistent dark "ops console" look instead of each widget's raw Tk
+# default grey. Plain tk widgets (Listbox, Text, Toplevel dialogs) aren't
+# ttk and don't pick up a ttk.Style automatically -- those are colored
+# directly from this same dict wherever they're created (see
+# ToolkitApp._build_style and every dialog builder), so nothing is left
+# looking like a different, older app bolted onto the window.
+PALETTE = {
+    "bg": "#1e2228",         # window / frame background
+    "bg_alt": "#262b33",     # panel / listbox background
+    "bg_input": "#14161a",  # entry / readonly-field background
+    "fg": "#e6e9ef",         # primary text
+    "fg_muted": "#8a93a3",  # secondary text / unavailable tools
+    "accent": "#3fa7ff",    # focus / links
+    "accent_dark": "#1f6fb2",  # selected-tab / active-button background
+    "ok": "#3ddc84",        # available / running-ok
+    "warn": "#f2b705",      # hints, truncation warnings
+    "danger": "#ff5c5c",    # kill / stop / errors
+    "border": "#343b46",
+    "term_bg": "#0c0c0c",
+    "term_fg": "#00ff46",
+}
+UI_FONT_FAMILY = "DejaVu Sans"
+MONO_FONT_FAMILY = "DejaVu Sans Mono"
+PAD = 8
+
+
+class _Tooltip:
+    """v6 NEW: small hover tooltip for a widget -- one shared
+    implementation so every toolbar button can explain itself without a
+    bar full of unlabeled icons, or a UI dense enough to need a separate
+    help document. Destroys its own popup on <Leave>/<ButtonPress>, so
+    nothing is left behind if the pointer moves on quickly."""
+
+    def __init__(self, widget, text: str):
+        self.widget = widget
+        self.text = text
+        self.tip = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _show(self, _event=None):
+        if self.tip is not None or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        except tk.TclError:
+            return   # widget already destroyed/unmapped
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            self.tip, text=self.text, justify="left",
+            background="#2a2f38", foreground=PALETTE["fg"],
+            relief="solid", borderwidth=1, font=(UI_FONT_FAMILY, 9),
+            padx=6, pady=3,
+        ).pack()
+
+    def _hide(self, _event=None):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
 
 # ---------------------------------------------------------------------------
 # Terminal emulator detection
@@ -241,6 +339,22 @@ class Tool:
     # ssh://10.10.10.10"), rather than one bare host/IP/URL/path. See
     # ToolkitApp._build_argv() for how this is used.
     target_is_argv: bool = False
+    # v5 NEW: other names the same tool ships under. Kali packages Impacket
+    # as `impacket-psexec` (NOT `psexec.py`, which only lives under
+    # /usr/share/doc/...), and NetExec as both `netexec` and `nxc`, so a
+    # lookup of only the canonical name showed those tools as "not found"
+    # on the very distros this launcher targets.
+    alt_binaries: tuple = ()
+
+
+def resolve_binary(tool: "Tool"):
+    """v5 NEW: first of tool.binary / tool.alt_binaries found on $PATH, or
+    None. Used for the availability check AND to substitute argv[0], so
+    what is shown/launched is the name that actually exists."""
+    for name in (tool.binary, *tool.alt_binaries):
+        if shutil.which(name):
+            return name
+    return None
 
 
 @dataclass
@@ -260,7 +374,8 @@ TACTICS = [
              "nmap -sC -sV -oN nmap_{target_safe}.txt {target}"),
         Tool("theHarvester (OSINT)", "theHarvester",
              "Passive OSINT: emails, subdomains, hosts.",
-             "theHarvester -d {target} -b all"),
+             "theHarvester -d {target} -b all",
+             alt_binaries=("theharvester",)),
         Tool("whois", "whois",
              "Domain registration lookup.",
              "whois {target}"),
@@ -300,7 +415,8 @@ TACTICS = [
         Tool("CrackMapExec/NetExec", "netexec",
              "Execute commands / validate creds across SMB, WinRM, etc. "
              "Target field: full netexec argv, e.g. 'smb 10.10.10.0/24 -u user -p pass -x whoami'.",
-             "netexec {target}", target_is_argv=True),
+             "netexec {target}", target_is_argv=True,
+             alt_binaries=("nxc",)),
     ]),
     Tactic("TA0003", "Persistence", [
         Tool("Metasploit Framework", "msfconsole",
@@ -339,7 +455,8 @@ TACTICS = [
     Tactic("TA0007", "Discovery", [
         Tool("NetExec (AD/host enum)", "netexec",
              "Domain/AD enumeration. Target field: full netexec argv.",
-             "netexec {target}", target_is_argv=True),
+             "netexec {target}", target_is_argv=True,
+             alt_binaries=("nxc",)),
         Tool("enum4linux-ng", "enum4linux-ng",
              "SMB/AD host enumeration.",
              "enum4linux-ng {target}"),
@@ -348,15 +465,15 @@ TACTICS = [
         Tool("Impacket psexec.py", "psexec.py",
              "Lateral movement over SMB with valid creds. Target field: "
              "e.g. 'user:pass@10.10.10.10'.",
-             "psexec.py {target}"),
+             "psexec.py {target}", alt_binaries=("impacket-psexec",)),
         Tool("Impacket wmiexec.py", "wmiexec.py",
              "Lateral movement over WMI with valid creds.",
-             "wmiexec.py {target}"),
+             "wmiexec.py {target}", alt_binaries=("impacket-wmiexec",)),
     ]),
     Tactic("TA0009", "Collection", [
         Tool("Impacket secretsdump.py", "secretsdump.py",
              "Dump SAM/NTDS/LSA secrets with valid creds/hash.",
-             "secretsdump.py {target}"),
+             "secretsdump.py {target}", alt_binaries=("impacket-secretsdump",)),
     ]),
     Tactic("TA0011", "Command and Control", [
         Tool("Metasploit multi/handler", "msfconsole",
@@ -386,54 +503,95 @@ TACTICS = [
 # Session logger
 # ---------------------------------------------------------------------------
 
+def _write_private(path: Path, text: str, append: bool = False) -> None:
+    """v5 NEW: write a file that is private to the user (0600). The log,
+    JSON export and config hold targets / tool arguments from a pentest
+    engagement; with the default umask they were created world-readable
+    (0644) in a world-traversable home on many distros."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "a" if append else "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 class SessionLogger:
     # Flags whose FOLLOWING token (space-separated form: "-p", "secret") is
     # masked before anything is written to disk.
-    _SENSITIVE_FLAGS = {
+    # v5: + Impacket's single-dash long options -hashes / -aesKey.
+    _SENSITIVE_FLAGS = frozenset({
         "-p", "-P", "--password", "--passwords", "--pass",
         "-H", "--hash", "--hashes", "-k", "--key", "--ntlm",
+        "-hashes", "-aesKey",
+    })
+    _LONG_NAMES = ("--password", "--passwords", "--pass",
+                   "--hash", "--hashes", "--key", "--ntlm")
+    _SHORT_LETTERS = "pPHk"
+    # v5 NEW: per-binary flags that are NOT secrets for that tool. v4 only
+    # special-cased msfvenom; the same false positive hit every tool that
+    # reuses -p/-P for ports or host-discovery: nmap "-p 80" was logged as
+    # "-p ***REDACTED***", nmap "-Pn" as "-P***REDACTED***" (the combined-
+    # form rule), scp "-P 2222" likewise. Over-redaction corrupts the
+    # report timeline this log exists to preserve.
+    _NON_SECRET_FLAGS = {
+        "msfvenom": frozenset({"-p", "-P"}),    # payload / platform
+        "nmap": frozenset({"-p", "-P"}),        # ports / -Pn -PS -PE ...
+        "nc": frozenset({"-p"}), "ncat": frozenset({"-p"}),
+        "netcat": frozenset({"-p"}),            # source/listen port
+        "scp": frozenset({"-p", "-P"}),         # preserve times / port
+        "ssh": frozenset({"-p"}),
+        "sqlmap": frozenset({"-p"}),            # injectable parameter
     }
-    # v3: also catch the COMBINED forms of the same flags -- "-pSecret",
-    # "--password=Secret" -- which the v2 redaction missed entirely
-    # (flagged in the v2 audit's "Suggested Improvements").
-    _COMBINED_LONG_RE = re.compile(
-        r'^(--password|--passwords|--pass|--hash|--hashes|--key|--ntlm)=(.+)$'
-    )
-    _COMBINED_SHORT_RE = re.compile(r'^-([pPHk])(.+)$')
-    # v4 CHANGED: redaction is now tool-aware. The generic "-p"/"-P" rule
-    # above is a false-positive magnet for tools where those letters mean
-    # something other than "password" -- msfvenom uses "-p" for the
-    # PAYLOAD module name (e.g. "-p windows/meterpreter/reverse_tcp"),
-    # which is exactly the kind of detail the OSCP report log exists to
-    # preserve, not scrub. Caught in the v3->v4 audit: _redact_argv had
-    # no knowledge of which tool it was redacting for, so it masked
-    # msfvenom's payload argument on every single run. Binaries listed
-    # here have their "-p"/"-P"/"--pass*" flags excluded from masking;
-    # add to this set if another tool overloads the same letters for a
-    # non-secret meaning.
-    _PASSWORD_FLAGS_NOT_APPLICABLE = {"msfvenom"}
-
+    # v5 NEW: credentials embedded in a token rather than behind a flag:
+    #   http://user:pw@host/        (URL userinfo -- sqlmap -u, curl, ...)
+    #   DOMAIN/user:pw@10.0.0.5     (Impacket psexec.py/wmiexec.py/
+    #                                secretsdump.py; the documented target
+    #                                format in this tool's own Lateral
+    #                                Movement notes was logged in PLAINTEXT)
+    _URL_CRED_RE = re.compile(r'(://[^/\s:@]*):([^/\s@]+)@')
+    _USERPASS_AT_RE = re.compile(r'^((?:[^\s:@/\\]+[/\\])?[^\s:@/\\]+):(.+)@([^@]*)$')
     def __init__(self):
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        # v5: 0700 so a fresh install doesn't leave engagement data readable
+        # by other local users (an already-existing dir is left as the user
+        # configured it).
+        LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         stamp = datetime.now().strftime("%Y-%m-%d")
         self.path = LOG_DIR / f"session_{stamp}.log"
 
     @classmethod
+    @functools.lru_cache(maxsize=None)
+    def _patterns(cls, exempt: frozenset):
+        """(sensitive_flags, long_re|None, short_re|None) for one tool's
+        exemption set. Cached: _redact_argv runs on every launch."""
+        sensitive = cls._SENSITIVE_FLAGS - exempt
+        longs = [n for n in cls._LONG_NAMES if n not in exempt]
+        letters = "".join(c for c in cls._SHORT_LETTERS if f"-{c}" not in exempt)
+        long_re = re.compile(r'^(' + "|".join(map(re.escape, longs)) + r')=(.+)$') if longs else None
+        short_re = re.compile(r'^-([' + letters + r'])(.+)$') if letters else None
+        return sensitive, long_re, short_re
+
+    @classmethod
+    def _redact_token(cls, token: str) -> str:
+        """v5 NEW: mask credentials embedded in a token (URL userinfo,
+        Impacket-style user:pass@host)."""
+        if "://" in token:
+            return cls._URL_CRED_RE.sub(r"\1:***REDACTED***@", token)
+        m = cls._USERPASS_AT_RE.match(token)
+        if m:
+            return f"{m.group(1)}:***REDACTED***@{m.group(3)}"
+        return token
+
+    @classmethod
     def _redact_argv(cls, argv: list, tool_binary: str = "") -> list:
-        """Mask credential-bearing values before they're written to disk,
-        in both the space-separated form (-p secret) and the combined
-        form (-psecret, --password=secret). Heuristic, not exhaustive --
+        """Mask credential-bearing values before they're written to disk:
+        the space-separated form (-p secret), the combined form (-psecret,
+        --password=secret) and (v5) credentials embedded in a token
+        (http://u:pw@h, DOMAIN/user:pw@host). Heuristic, not exhaustive --
         treat the log as reporting evidence, not as a guaranteed-safe
-        credential store. tool_binary (v4 NEW) narrows the flag set for
-        tools where a masked letter has a different, non-secret meaning
-        (see _PASSWORD_FLAGS_NOT_APPLICABLE)."""
-        sensitive_flags = cls._SENSITIVE_FLAGS
-        long_re = cls._COMBINED_LONG_RE
-        short_re = cls._COMBINED_SHORT_RE
-        if tool_binary in cls._PASSWORD_FLAGS_NOT_APPLICABLE:
-            sensitive_flags = sensitive_flags - {"-p", "-P", "--pass", "--password", "--passwords"}
-            long_re = re.compile(r'^(--hash|--hashes|--key|--ntlm)=(.+)$')
-            short_re = re.compile(r'^-([Hk])(.+)$')
+        credential store. tool_binary narrows the flag set for tools where
+        a masked letter has a different, non-secret meaning (see
+        _NON_SECRET_FLAGS)."""
+        exempt = cls._NON_SECRET_FLAGS.get(tool_binary, frozenset())
+        sensitive_flags, long_re, short_re = cls._patterns(exempt)
         redacted = []
         mask_next = False
         for token in argv:
@@ -441,15 +599,15 @@ class SessionLogger:
                 redacted.append("***REDACTED***")
                 mask_next = False
                 continue
-            long_match = long_re.match(token)
+            long_match = long_re.match(token) if long_re else None
             if long_match:
                 redacted.append(f"{long_match.group(1)}=***REDACTED***")
                 continue
-            short_match = short_re.match(token)
+            short_match = short_re.match(token) if short_re else None
             if short_match:
                 redacted.append(f"-{short_match.group(1)}***REDACTED***")
                 continue
-            redacted.append(token)
+            redacted.append(cls._redact_token(token))
             if token in sensitive_flags:
                 mask_next = True
         return redacted
@@ -469,8 +627,7 @@ class SessionLogger:
             f"argv={safe_argv!r}\n"
         )
         try:
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
+            _write_private(self.path, line, append=True)   # v5: 0600
         except OSError as exc:
             # Logging is best-effort and must never block running a tool.
             print(f"[mitre_toolkit] warning: could not write session log: {exc}",
@@ -500,7 +657,7 @@ class SessionLogger:
                     except (ValueError, SyntaxError):
                         rec[key] = raw_value
                 records.append(rec)
-        out_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+        _write_private(out_path, json.dumps(records, indent=2))   # v5: 0600
         return out_path
 
 
@@ -512,15 +669,25 @@ def load_config() -> dict:
     for candidate in [CONFIG_PATH, *LEGACY_CONFIG_PATHS]:
         if candidate.exists():
             try:
-                return json.loads(candidate.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 continue
+            # v5 CHANGED: a hand-edited / corrupted config that is valid
+            # JSON but not an object ("[]", "null", "3") used to be
+            # returned as-is and crash ToolkitApp.__init__ at
+            # config_data.get(...) before the window ever opened.
+            if isinstance(data, dict):
+                return data
     return {}
 
 
 def save_config(cfg: dict) -> None:
+    # v5 CHANGED: atomic (temp file + os.replace) and 0600, so a crash or a
+    # full disk mid-write can't leave a truncated config behind.
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
     try:
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        _write_private(tmp, json.dumps(cfg, indent=2))
+        os.replace(tmp, CONFIG_PATH)
     except OSError:
         pass
 
@@ -533,11 +700,25 @@ def parse_target_list(raw_text: str) -> tuple:
     """Parse a block of text (one target/CIDR per line, '#' comments and
     blank lines ignored) into a flat list of target strings. A line that
     parses as a CIDR network is expanded to its individual host addresses
-    (capped at MAX_QUEUE_TARGETS to avoid accidentally queuing, say, a
-    /8). Returns (targets, warnings) -- warnings is a list of human-
-    readable strings about anything truncated or skipped."""
+    (capped at MAX_QUEUE_TARGETS). Duplicates are dropped (first wins).
+    Returns (targets, warnings) -- warnings is a list of human-readable
+    strings about anything truncated or skipped.
+
+    v5 CHANGED (resource bug): the cap used to be applied AFTER
+    list(network.hosts()), so the "capped so you don't queue a /8" guard
+    only ran once the whole network had been materialized -- measured on
+    v4: a /12 took 2.2 s and ~100 MB, a /8 ~30 s and >1 GB, and an IPv6
+    /64 (2**64 hosts) never returned, freezing the GUI. hosts() is a lazy
+    generator, so islice() takes just MAX_QUEUE_TARGETS + 1 of them."""
     targets = []
+    seen = set()
     warnings = []
+
+    def add(item: str):
+        if item not in seen:
+            seen.add(item)
+            targets.append(item)
+
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -548,20 +729,25 @@ def parse_target_list(raw_text: str) -> tuple:
             except (AddressValueError, ValueError):
                 network = None
             if network is not None:
-                hosts = list(network.hosts()) or [network.network_address]
+                hosts = list(islice(network.hosts(), MAX_QUEUE_TARGETS + 1))
+                if not hosts:                       # /32 (or /128) network
+                    hosts = [network.network_address]
                 if len(hosts) > MAX_QUEUE_TARGETS:
                     warnings.append(
-                        f"{line} expands to {len(hosts)} hosts -- "
-                        f"truncated to the first {MAX_QUEUE_TARGETS}."
+                        f"{line} expands to {network.num_addresses} addresses "
+                        f"-- truncated to the first {MAX_QUEUE_TARGETS}."
                     )
                     hosts = hosts[:MAX_QUEUE_TARGETS]
-                targets.extend(str(h) for h in hosts)
+                for h in hosts:
+                    add(str(h))
                 continue
-        targets.append(line)
+        add(line)
+        if len(targets) > MAX_QUEUE_TARGETS:
+            break   # no point reading the rest of a huge pasted list
     if len(targets) > MAX_QUEUE_TARGETS:
         warnings.append(
-            f"Target list has {len(targets)} entries -- truncated to "
-            f"the first {MAX_QUEUE_TARGETS}."
+            f"Target list has more than {MAX_QUEUE_TARGETS} entries -- "
+            f"truncated to the first {MAX_QUEUE_TARGETS}."
         )
         targets = targets[:MAX_QUEUE_TARGETS]
     return targets, warnings
@@ -607,6 +793,12 @@ class TerminalSession:
         else:  # pragma: no cover -- older pyte without HistoryScreen
             self.screen = pyte.Screen(cols, rows)
         self.stream = pyte.Stream(self.screen)
+        # v5 NEW: stateful decoder. v4 decoded each os.read() chunk on its
+        # own with errors="replace", so a multi-byte UTF-8 character split
+        # across two reads (box-drawing, progress bars, non-ASCII banners)
+        # became two U+FFFD garbage cells. (Latent: not reproducible on
+        # light output, but guaranteed under sustained output.)
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.out_queue: "queue.Queue[bytes]" = queue.Queue()
         self.alive = True
         # finalized tracks whether _poll_terminals has already done its one
@@ -631,12 +823,24 @@ class TerminalSession:
                 os.chroot(chroot_path)
                 os.chdir("/")
 
+        # v5 CHANGED: the child's TERM is forced to "xterm". A GUI launched
+        # from a desktop entry/sudo often has TERM unset or "dumb", and
+        # ncurses tools (msfconsole's readline, hashcat/john status, less,
+        # nmap --stats-every) then fail or emit nothing useful; a parent
+        # TERM like "xterm-kitty" produces escape sequences pyte can't
+        # render. "xterm" is the one entry every terminfo database has,
+        # including a minimal chroot's, and pyte understands it.
+        env = dict(os.environ)
+        env["TERM"] = "xterm"
         try:
             self.proc = subprocess.Popen(
                 self.argv,
                 stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                preexec_fn=preexec, close_fds=True,
+                preexec_fn=preexec, close_fds=True, env=env,
             )
+        except BaseException:
+            os.close(master_fd)   # v5: v4 leaked master_fd if Popen raised
+            raise                 # (e.g. chroot target missing -> OSError)
         finally:
             os.close(slave_fd)
         self.master_fd = master_fd
@@ -645,9 +849,29 @@ class TerminalSession:
         self._reader_thread.start()
 
     def _read_loop(self):
+        # v5 CHANGED: poll with select() (0.25 s) instead of a bare blocking
+        # os.read(). v4's terminate() had to close the fd out from under a
+        # thread blocked in read() to wake it -- the classic close-while-
+        # reading fd race. Now the thread notices `alive == False` by
+        # itself, and terminate()/kill() close the fd only AFTER joining it.
+        fd = self.master_fd
         while self.alive:
             try:
-                chunk = os.read(self.master_fd, 4096)
+                ready, _, _ = select.select([fd], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                # Idle. If the direct child has exited and nothing is left
+                # to read, stop -- otherwise a daemonized grandchild that
+                # keeps the slave open would pin this thread (and the fd)
+                # for the life of the app.
+                if self.proc is not None and self.proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
             except OSError:
                 break
             if not chunk:
@@ -678,16 +902,36 @@ class TerminalSession:
                     chunk = self.out_queue.get_nowait()
                 except queue.Empty:
                     break
-                self.stream.feed(chunk.decode("utf-8", errors="replace"))
+                # v5: stateful decode (see __init__) -- never splits a
+                # multi-byte character across chunks.
+                self.stream.feed(self._decoder.decode(chunk))
                 changed = True
         return changed
 
     def send_keys(self, data: bytes):
-        if self.master_fd is not None and self.alive:
-            try:
-                os.write(self.master_fd, data)
-            except OSError:
-                pass
+        """v5 CHANGED: writes in small chunks, each gated by select(), under
+        the same lock that guards closing the fd. v4 did one blocking
+        os.write() on the Tk main thread (a large paste into a child that
+        isn't reading froze the whole GUI once the tty buffer filled), and
+        could write to a stale fd number that the reader thread had just
+        closed and the kernel had re-issued to another tab's new pty. Gives
+        up only after ~2 s without progress."""
+        view = memoryview(data)
+        last_progress = time.monotonic()
+        while view:
+            with self._close_lock:
+                if self._fd_closed or self.master_fd is None or not self.alive:
+                    return
+                try:
+                    _, writable, _ = select.select([], [self.master_fd], [], 0.1)
+                    if writable:
+                        n = os.write(self.master_fd, view[:256])
+                        view = view[n:]
+                        last_progress = time.monotonic()
+                except (OSError, ValueError):
+                    return
+            if view and time.monotonic() - last_progress > 2.0:
+                return
 
     def scroll(self, lines: int):
         """v3 NEW: scroll the HistoryScreen's viewport. Positive = back
@@ -711,14 +955,15 @@ class TerminalSession:
             return
         self.cols, self.rows = cols, rows
         self.screen.resize(rows, cols)   # pyte.Screen.resize(lines, columns)
-        if self.master_fd is not None and self.alive:
-            try:
-                fcntl.ioctl(
-                    self.master_fd, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", rows, cols, 0, 0),
-                )
-            except OSError:
-                pass
+        with self._close_lock:   # v5: don't ioctl an fd that was just closed
+            if self.master_fd is not None and not self._fd_closed and self.alive:
+                try:
+                    fcntl.ioctl(
+                        self.master_fd, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows, cols, 0, 0),
+                    )
+                except OSError:
+                    pass
 
     def is_running(self) -> bool:
         return self.alive and self.proc is not None and self.proc.poll() is None
@@ -761,14 +1006,15 @@ class TerminalSession:
         fallback when a tool ignores this."""
         self.alive = False
         self._signal_process_group(signal.SIGTERM)
-        self._close_master_fd()
-        # Join (bounded, so a wedged thread can't hang the GUI) so the
-        # reader thread has observed the close and exited before the
-        # caller opens a new pty for this tab -- otherwise the kernel
-        # could reuse the just-closed fd number for the new session
-        # while the old thread is still mid-read on it.
+        # v5 CHANGED order: join the reader FIRST (it sees alive == False
+        # within one 0.25 s select tick and exits), close the fd AFTER. The
+        # join is bounded so a wedged thread can't hang the GUI; closing
+        # only once the thread is done means the kernel can't re-issue the
+        # fd number to the caller's next pty while the old thread is still
+        # using it.
         if self._reader_thread is not None and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=1.0)
+        self._close_master_fd()
 
     def kill(self):
         """v3 NEW: SIGKILL fallback for a tool that ignores SIGTERM/
@@ -777,9 +1023,9 @@ class TerminalSession:
         the whole process group too, same fix as terminate()."""
         self.alive = False
         self._signal_process_group(signal.SIGKILL)
-        self._close_master_fd()
         if self._reader_thread is not None and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=1.0)
+        self._close_master_fd()   # v5: after the join, same as terminate()
 
     def render_text(self) -> str:
         return "\n".join(self.screen.display)
@@ -809,7 +1055,7 @@ class TerminalSession:
         for row_idx, line in enumerate(self.screen.display):
             draw.text((10, 10 + row_idx * char_h), line,
                        font=font, fill=(0, 255, 70))
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         img.save(path, "PNG")
 
 
@@ -822,13 +1068,19 @@ class ToolkitApp(tk.Tk):
     # bare host/IP/URL/path shouldn't contain stray spaces or quotes.
     # Deliberately permissive (this flags obvious mistakes, it does not
     # validate that something is a real hostname).
-    _SIMPLE_TARGET_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._\-:/%?=&@~]*[A-Za-z0-9/])?$')
+    # v6 CHANGED: leading ':' (IPv6 "::" shorthand, e.g. "::1",
+    # "fe80::1") and a trailing ']' (a bracketed IPv6 literal, e.g.
+    # "[::1]") are now accepted -- v5's regex required the target to
+    # both start and end with an alphanumeric, so every bare IPv6
+    # address using the "::" shorthand was flagged as malformed.
+    _SIMPLE_TARGET_RE = re.compile(r'^\[?[A-Za-z0-9:](?:[A-Za-z0-9._\-:/%?=&@~]*[A-Za-z0-9:/\]])?\]?$')
 
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("980x720")
-        self.minsize(820, 600)
+        self.geometry("1150x760")   # v6: a bit wider/taller for the header bar
+        self.minsize(860, 620)
+        self._build_style()         # v6 NEW: must run before any widget is built
 
         self.config_data = load_config()
         self.logger = SessionLogger()
@@ -848,6 +1100,15 @@ class ToolkitApp(tk.Tk):
         # the rest of the queue. Keeping the real one here lets every
         # queued run update the visible widget instead of an orphaned var.
         self._tab_cmd_vars = {}
+        # v6 NEW below: tactic_id -> list mapping a visible listbox ROW to
+        # the tool's real index in tactic.tools, so the per-tab search/
+        # filter box can hide non-matching rows without shifting what
+        # on_select()/_resolve_argv() resolve a selection to.
+        self._tab_tool_index_map = {}
+        self._tactic_tab_index = {}       # tactic_id -> notebook tab index
+        self._tab_running_shown = {}      # tactic_id -> bool already reflected on its tab label
+        self._external_buttons = []       # buttons that need a terminal emulator
+        self._embedded_buttons = []       # buttons that need pty + pyte
 
         term_binary, term_template = detect_terminal()
         override = self.config_data.get("terminal_binary")
@@ -862,6 +1123,7 @@ class ToolkitApp(tk.Tk):
 
         self._build_menu()
         self._build_layout()
+        self._refresh_terminal_button_states()   # v6 NEW: initial button/badge state
         # Registered ONCE (not once per tab) -- only refreshes the active
         # tab's preview + hint, so a keystroke in the target field does
         # O(1) work instead of O(number of tabs).
@@ -898,6 +1160,69 @@ class ToolkitApp(tk.Tk):
                 " but package names/paths may differ on your distro.",
             )
 
+    # -- style (v6 NEW) ---------------------------------------------------
+    def _build_style(self):
+        """One ttk.Style pass for the whole app -- see PALETTE above.
+        'clam' is the one built-in ttk theme that honors custom colors on
+        every widget it styles on Linux ('default'/'alt' ignore background/
+        foreground on several widgets); the other names are probed in case
+        'clam' isn't compiled into some distro's Tk. Plain (non-ttk) widgets
+        -- tk.Listbox, tk.Text, tk.Toplevel dialogs -- aren't touched by
+        ttk.Style at all and are colored directly wherever they're built."""
+        self.configure(background=PALETTE["bg"])
+        style = ttk.Style(self)
+        for candidate in ("clam", "alt", "default"):
+            if candidate in style.theme_names():
+                style.theme_use(candidate)
+                break
+        style.configure(".", background=PALETTE["bg"], foreground=PALETTE["fg"],
+                         font=(UI_FONT_FAMILY, 10))
+        style.configure("TFrame", background=PALETTE["bg"])
+        style.configure("TLabel", background=PALETTE["bg"], foreground=PALETTE["fg"])
+        style.configure("Muted.TLabel", background=PALETTE["bg"], foreground=PALETTE["fg_muted"])
+        style.configure("Hint.TLabel", background=PALETTE["bg"], foreground=PALETTE["warn"])
+        style.configure("Header.TLabel", background=PALETTE["bg"], foreground=PALETTE["fg"],
+                         font=(UI_FONT_FAMILY, 15, "bold"))
+        style.configure("Badge.TLabel", background=PALETTE["bg"], foreground=PALETTE["fg_muted"],
+                         font=(UI_FONT_FAMILY, 9))
+        style.configure("BadgeOk.TLabel", background=PALETTE["bg"], foreground=PALETTE["ok"],
+                         font=(UI_FONT_FAMILY, 9, "bold"))
+        style.configure("BadgeWarn.TLabel", background=PALETTE["bg"], foreground=PALETTE["warn"],
+                         font=(UI_FONT_FAMILY, 9, "bold"))
+        style.configure("TNotebook", background=PALETTE["bg"], borderwidth=0)
+        style.configure("TNotebook.Tab", background=PALETTE["bg_alt"],
+                         foreground=PALETTE["fg_muted"], padding=(10, 5))
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", PALETTE["accent_dark"])],
+            foreground=[("selected", PALETTE["fg"])],
+        )
+        style.configure("TButton", background=PALETTE["bg_alt"], foreground=PALETTE["fg"],
+                         padding=(8, 4), borderwidth=1, focusthickness=1)
+        style.map(
+            "TButton",
+            background=[("active", PALETTE["accent_dark"]), ("disabled", PALETTE["bg"])],
+            foreground=[("disabled", PALETTE["fg_muted"])],
+        )
+        style.configure("Danger.TButton", background=PALETTE["bg_alt"], foreground=PALETTE["danger"])
+        style.map("Danger.TButton", foreground=[("disabled", PALETTE["fg_muted"])])
+        style.configure("TEntry", fieldbackground=PALETTE["bg_input"],
+                         foreground=PALETTE["fg"], insertcolor=PALETTE["fg"],
+                         bordercolor=PALETTE["border"])
+        style.map(
+            "TEntry",
+            fieldbackground=[("readonly", PALETTE["bg_input"]), ("disabled", PALETTE["bg"])],
+            foreground=[("disabled", PALETTE["fg_muted"])],
+        )
+        style.configure("TLabelframe", background=PALETTE["bg"], foreground=PALETTE["fg"],
+                         bordercolor=PALETTE["border"])
+        style.configure("TLabelframe.Label", background=PALETTE["bg"],
+                         foreground=PALETTE["fg_muted"], font=(UI_FONT_FAMILY, 9, "bold"))
+        style.configure("TScrollbar", background=PALETTE["bg_alt"],
+                         troughcolor=PALETTE["bg"], bordercolor=PALETTE["border"])
+        style.configure("TSeparator", background=PALETTE["border"])
+        style.configure("TMenubutton", background=PALETTE["bg_alt"], foreground=PALETTE["fg"])
+
     # -- menu -----------------------------------------------------------
     def _build_menu(self):
         menubar = tk.Menu(self)
@@ -918,16 +1243,30 @@ class ToolkitApp(tk.Tk):
         # through the same cleanup.
         file_menu.add_command(label="Quit", command=self._on_close)
         menubar.add_cascade(label="File", menu=file_menu)
+
+        # v6 NEW: Help > About -- a reasonably professional app names
+        # itself and its version somewhere other than the title bar.
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="About", command=self._show_about)
+        menubar.add_cascade(label="Help", menu=help_menu)
+
         self.config(menu=menubar)
 
     def _set_terminal_binary(self):
         top = tk.Toplevel(self)
         top.title("Set Terminal Binary")
-        top.geometry("360x120")
-        tk.Label(top, text="Terminal binary name (must be on $PATH):").pack(pady=(12, 4))
-        entry = tk.Entry(top, width=30)
+        top.geometry("380x130")
+        top.configure(background=PALETTE["bg"])   # v6: match the main window
+        tk.Label(
+            top, text="Terminal binary name (must be on $PATH):",
+            background=PALETTE["bg"], foreground=PALETTE["fg"],
+        ).pack(pady=(12, 4))
+        entry = tk.Entry(
+            top, width=30, background=PALETTE["bg_input"], foreground=PALETTE["fg"],
+            insertbackground=PALETTE["fg"], relief="flat",
+        )
         entry.insert(0, self.terminal_binary or "")
-        entry.pack()
+        entry.pack(ipady=3)
 
         def apply_and_close():
             val = entry.get().strip()
@@ -949,9 +1288,22 @@ class ToolkitApp(tk.Tk):
             self.terminal_template = known[val]
             self.config_data["terminal_binary"] = val
             save_config(self.config_data)
+            self._refresh_terminal_button_states()   # v6 NEW: re-enable Launch buttons
             top.destroy()
 
-        tk.Button(top, text="Save", command=apply_and_close).pack(pady=10)
+        ttk.Button(top, text="Save", command=apply_and_close).pack(pady=10)
+
+    def _show_about(self):
+        """v6 NEW: File > Help > About."""
+        messagebox.showinfo(
+            APP_TITLE,
+            f"{APP_TITLE}\n\n"
+            "A single-file Tkinter launcher that organizes pentest-distro "
+            "tools by MITRE ATT&CK tactic, for authorized OSCP-lab/CTF use.\n\n"
+            f"Distro: {self.distro_info['pretty_name']}\n"
+            f"Terminal: {self.terminal_binary or 'none found'}\n"
+            f"Session log: {self.logger.path}",
+        )
 
     def _show_distro_info(self):
         info = self.distro_info
@@ -966,9 +1318,11 @@ class ToolkitApp(tk.Tk):
     def _set_chroot_path(self):
         top = tk.Toplevel(self)
         top.title("Set Chroot Path")
-        top.geometry("460x210")
+        top.geometry("460x220")
+        top.configure(background=PALETTE["bg"])   # v6: match the main window
         tk.Label(
             top, wraplength=420, justify="left",
+            background=PALETTE["bg"], foreground=PALETTE["fg"],
             text=(
                 "Path to a chroot root filesystem to run each embedded-"
                 "terminal command inside (must contain a working /bin/bash "
@@ -983,9 +1337,12 @@ class ToolkitApp(tk.Tk):
                 "as a containment boundary."
             ),
         ).pack(pady=(12, 6), padx=10)
-        entry = tk.Entry(top, width=48)
+        entry = tk.Entry(
+            top, width=48, background=PALETTE["bg_input"], foreground=PALETTE["fg"],
+            insertbackground=PALETTE["fg"], relief="flat",
+        )
         entry.insert(0, self.chroot_path)
-        entry.pack()
+        entry.pack(ipady=3)
 
         def apply_and_close():
             val = entry.get().strip()
@@ -1004,7 +1361,7 @@ class ToolkitApp(tk.Tk):
             save_config(self.config_data)
             top.destroy()
 
-        tk.Button(top, text="Save", command=apply_and_close).pack(pady=10)
+        ttk.Button(top, text="Save", command=apply_and_close).pack(pady=10)
 
     def _export_log_json(self):
         """v3 NEW: File > Export Session Log as JSON."""
@@ -1032,6 +1389,7 @@ class ToolkitApp(tk.Tk):
 
     def _poll_terminals(self):
         for tactic_id, session in list(self.terminal_sessions.items()):
+            self._update_tab_running_marker(tactic_id)   # v6 NEW
             widget = self.terminal_widgets.get(tactic_id)
             if widget is None:
                 continue
@@ -1050,6 +1408,28 @@ class ToolkitApp(tk.Tk):
                     self.after(300, lambda tid=tactic_id: self._advance_queue_by_id(tid))
         self._poll_after_id = self.after(150, self._poll_terminals)
 
+    def _update_tab_running_marker(self, tactic_id: str):
+        """v6 NEW: append/remove a small running-indicator marker on the
+        tab's own label, so which of (up to) 14 tabs has a live embedded
+        command is visible without clicking through each one. Cheap: bails
+        out before touching the Tk notebook at all when nothing changed."""
+        idx = self._tactic_tab_index.get(tactic_id)
+        if idx is None:
+            return
+        session = self.terminal_sessions.get(tactic_id)
+        running = session is not None and session.is_running()
+        if self._tab_running_shown.get(tactic_id) == running:
+            return
+        self._tab_running_shown[tactic_id] = running
+        tactic = next((t for t in TACTICS if t.tactic_id == tactic_id), None)
+        if tactic is None:
+            return
+        base = f"{tactic.tactic_id} {tactic.name}"
+        try:
+            self.notebook.tab(idx, text=f"{base}  ●" if running else base)
+        except tk.TclError:
+            pass   # window closing
+
     @staticmethod
     def _redraw_terminal(widget: tk.Text, session: TerminalSession):
         widget.config(state="normal")
@@ -1066,6 +1446,28 @@ class ToolkitApp(tk.Tk):
 
     # -- main layout ------------------------------------------------------
     def _build_layout(self):
+        # v6 NEW: header bar -- app identity + at-a-glance distro/terminal
+        # badges, so the detail that used to live only in the small status
+        # line at the very bottom (easy to miss on a 1150-wide window) is
+        # also visible immediately under the title.
+        header = ttk.Frame(self, padding=(PAD, PAD, PAD, 4))
+        header.pack(fill="x")
+        ttk.Label(header, text="MITRE ATT&CK Toolkit", style="Header.TLabel").pack(side="left")
+        ttk.Label(header, text=f"v{APP_VERSION}", style="Muted.TLabel").pack(
+            side="left", padx=(8, 0), pady=(4, 0))
+
+        badges = ttk.Frame(header)
+        badges.pack(side="right")
+        distro_label = self.distro_info["matched_label"] or self.distro_info["pretty_name"]
+        distro_style = "BadgeOk.TLabel" if self.distro_info["known_pentest"] else "Badge.TLabel"
+        ttk.Label(badges, text=f"●  {distro_label}", style=distro_style).pack(side="left", padx=(0, 14))
+        term_label = self.terminal_binary or "no terminal found"
+        term_style = "BadgeOk.TLabel" if self.terminal_binary else "BadgeWarn.TLabel"
+        self.terminal_badge = ttk.Label(badges, text=f"●  {term_label}", style=term_style)
+        self.terminal_badge.pack(side="left")
+
+        ttk.Separator(self, orient="horizontal").pack(fill="x", padx=PAD)
+
         top_frame = ttk.Frame(self, padding=8)
         top_frame.pack(fill="x")
 
@@ -1080,16 +1482,17 @@ class ToolkitApp(tk.Tk):
         # launch anything.
         self.target_hint_var = tk.StringVar()
         self.target_hint_label = ttk.Label(
-            top_frame, textvariable=self.target_hint_var, foreground="#b35900",
+            top_frame, textvariable=self.target_hint_var, style="Hint.TLabel",   # v6: themed color
         )
         self.target_hint_label.pack(side="left", padx=6)
 
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, padx=8, pady=8)
 
-        for tactic in TACTICS:
+        for i, tactic in enumerate(TACTICS):
             frame = ttk.Frame(self.notebook, padding=8)
             self.notebook.add(frame, text=f"{tactic.tactic_id} {tactic.name}")
+            self._tactic_tab_index[tactic.tactic_id] = i   # v6 NEW: for the running-marker
             self._build_tactic_tab(frame, tactic)
 
         status = ttk.Frame(self, padding=(8, 0, 8, 8))
@@ -1102,95 +1505,210 @@ class ToolkitApp(tk.Tk):
                 f"v{APP_VERSION}    |    Distro: {distro_label}    |    "
                 f"Terminal: {term_label}    |    Log: {self.logger.path}"
             ),
+            style="Muted.TLabel",
         )
         self.status_label.pack(side="left")
+
+    def _refresh_terminal_button_states(self):
+        """v6 NEW: enable/disable every 'Launch in External Terminal'
+        button (one per tab) based on whether a terminal emulator is
+        currently configured, and refresh the header badge to match --
+        called at startup and again right after File > Set Terminal
+        Binary succeeds, so the buttons never sit clickable into a
+        guaranteed 'No terminal emulator configured' error."""
+        state = "normal" if self.terminal_binary else "disabled"
+        for btn in self._external_buttons:
+            try:
+                btn.configure(state=state)
+            except tk.TclError:
+                pass   # tab destroyed (shouldn't happen -- tabs are static)
+        if hasattr(self, "terminal_badge"):
+            term_label = self.terminal_binary or "no terminal found"
+            term_style = "BadgeOk.TLabel" if self.terminal_binary else "BadgeWarn.TLabel"
+            self.terminal_badge.configure(text=f"●  {term_label}", style=term_style)
 
     def _build_tactic_tab(self, frame, tactic: Tactic):
         left = ttk.Frame(frame)
         left.pack(side="left", fill="y", padx=(0, 10))
 
-        listbox = tk.Listbox(left, width=42, height=20, exportselection=False)
-        for tool in tactic.tools:
-            available = bool(shutil.which(tool.binary))
-            label = tool.name if available else f"{tool.name}  [not found: {tool.binary}]"
-            listbox.insert("end", label)
-            if not available:
-                listbox.itemconfig("end", foreground="#aaaaaa")
+        # v6 NEW: per-tab search/filter box above the tool list -- a quick
+        # win for "effectiveness/efficiency" on tabs like Credential Access
+        # or Lateral Movement where every entry is worth scanning by name.
+        # Filtering hides rows rather than reordering tactic.tools, so a
+        # separate row->tool index map (self._tab_tool_index_map) is what
+        # on_select()/_resolve_argv() actually resolve a selection through
+        # -- that way a filtered view can never desync a click from the
+        # tool it visibly points at.
+        filter_var = tk.StringVar()
+        filter_entry = ttk.Entry(left, textvariable=filter_var, width=42)
+        filter_entry.insert(0, "")
+        filter_entry.pack(side="top", fill="x", pady=(0, 4))
+        _Tooltip(filter_entry, "Filter this tab's tool list by name")
+
+        list_frame = ttk.Frame(left)
+        list_frame.pack(side="top", fill="y")
+        listbox = tk.Listbox(
+            list_frame, width=42, height=19, exportselection=False,
+            background=PALETTE["bg_alt"], foreground=PALETTE["fg"],
+            selectbackground=PALETTE["accent_dark"], selectforeground=PALETTE["fg"],
+            highlightthickness=1, highlightbackground=PALETTE["border"],
+            relief="flat", borderwidth=0,
+        )
         listbox.pack(side="left", fill="y")
-        scrollbar = ttk.Scrollbar(left, orient="vertical", command=listbox.yview)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=listbox.yview)
         scrollbar.pack(side="left", fill="y")
         listbox.config(yscrollcommand=scrollbar.set)
+
+        def populate_listbox(filter_text: str = ""):
+            needle = filter_text.strip().lower()
+            prior_tool = self._tab_current_tool.get(tactic.tactic_id)
+            listbox.delete(0, "end")
+            index_map = []
+            for i, tool in enumerate(tactic.tools):
+                if needle and needle not in tool.name.lower() and needle not in tool.description.lower():
+                    continue
+                available = resolve_binary(tool) is not None   # v5: alt names
+                label = (f"✓ {tool.name}" if available
+                         else f"✗ {tool.name}  (not found: {tool.binary})")
+                listbox.insert("end", label)
+                listbox.itemconfig("end", foreground=PALETTE["fg"] if available else PALETTE["fg_muted"])
+                index_map.append(i)
+            self._tab_tool_index_map[tactic.tactic_id] = index_map
+            # Keep the previously selected tool selected if the new filter
+            # still shows it; otherwise fall back to the first visible row.
+            if prior_tool is not None and prior_tool in tactic.tools:
+                prior_real_index = tactic.tools.index(prior_tool)
+                if prior_real_index in index_map:
+                    listbox.selection_set(index_map.index(prior_real_index))
+                    return
+            if index_map:
+                listbox.selection_set(0)
+
+        filter_var.trace_add(
+            "write", lambda *_: (populate_listbox(filter_var.get()), on_select()))
 
         right = ttk.Frame(frame)
         right.pack(side="left", fill="both", expand=True)
 
-        desc_text = tk.Text(right, height=6, wrap="word", state="disabled")
+        desc_text = tk.Text(
+            right, height=5, wrap="word", state="disabled",
+            background=PALETTE["bg_alt"], foreground=PALETTE["fg"],
+            relief="flat", borderwidth=0, padx=6, pady=4,
+            font=(UI_FONT_FAMILY, 10),
+        )
         desc_text.pack(fill="x", pady=(0, 8))
 
         cmd_var = tk.StringVar()
         self._tab_cmd_vars[tactic.tactic_id] = cmd_var  # v4 NEW: see __init__
-        cmd_label = ttk.Label(right, text="Resolved command:")
-        cmd_label.pack(anchor="w")
-        cmd_entry = ttk.Entry(right, textvariable=cmd_var, state="readonly")
+        ttk.Label(right, text="Resolved command:", style="Muted.TLabel").pack(anchor="w")
+        cmd_entry = ttk.Entry(right, textvariable=cmd_var, state="readonly",
+                               font=(MONO_FONT_FAMILY, 9))
         cmd_entry.pack(fill="x", pady=(0, 8))
 
-        # Button rows: kept short (2-3 per row) -- a single wide row can
-        # exceed the available frame width on narrower windows, and Tk's
-        # pack geometry manager silently leaves the overflow button
-        # unmapped (0 width, invisible) rather than wrapping it.
-        btn_row1 = ttk.Frame(right)
-        btn_row1.pack(anchor="w", pady=(0, 2))
-        ttk.Button(
-            btn_row1, text="Launch in External Terminal",
+        # v6 CHANGED: three labeled + tooltipped groups (Run / Control /
+        # Reporting) instead of three unlabeled button rows -- same
+        # commands, clearer at a glance which actions affect a running
+        # session vs. which just read or export one. Buttons that are
+        # guaranteed to fail right now (no terminal configured; pyte/pty
+        # unavailable) are disabled instead of left clickable into an
+        # error dialog -- see self._external_buttons / self._embedded_buttons
+        # and _refresh_terminal_button_states().
+        embedded_ok = pty is not None and pyte is not None
+        embedded_state = "normal" if embedded_ok else "disabled"
+        embedded_hint = "" if embedded_ok else "  (needs: pip install pyte)"
+
+        # v6: one row per group (Run, then Control, then Reporting) rather
+        # than packing more than one labelframe into a row -- confirmed
+        # against the real pane width that two full groups side by side
+        # already overflow it, and (like the old per-row button limit this
+        # replaces) Tk's pack() silently clips the overflow instead of
+        # wrapping it, so a group sharing a row can lose its last button
+        # with no error and no visual cue other than a blank gap.
+        groups_row1 = ttk.Frame(right)
+        groups_row1.pack(anchor="w", fill="x", pady=(0, 4))
+        groups_row2 = ttk.Frame(right)
+        groups_row2.pack(anchor="w", fill="x", pady=(0, 4))
+        groups_row3 = ttk.Frame(right)
+        groups_row3.pack(anchor="w", fill="x", pady=(0, 6))
+
+        run_group = ttk.LabelFrame(groups_row1, text="Run", padding=6)
+        run_group.pack(side="left", anchor="n", padx=(0, 6))
+        launch_btn = ttk.Button(
+            run_group, text="▶ External",
             command=lambda: self._launch(tactic, listbox, cmd_var),
-        ).pack(side="left")
-        ttk.Button(
-            btn_row1, text="Run in Embedded Terminal",
+        )
+        launch_btn.pack(side="left")
+        _Tooltip(launch_btn, "Launch the resolved command in a new terminal window")
+        self._external_buttons.append(launch_btn)
+        embed_btn = ttk.Button(
+            run_group, text=f"▶ Embedded{embedded_hint}",
             command=lambda: self._run_embedded(tactic, listbox, cmd_var),
-        ).pack(side="left", padx=6)
-        ttk.Button(
-            btn_row1, text="Copy Command",
-            command=lambda: self._copy_command(cmd_var),
-        ).pack(side="left", padx=6)
+            state=embedded_state,
+        )
+        embed_btn.pack(side="left", padx=6)
+        _Tooltip(embed_btn, "Run inside this tab's own terminal pane, below")
+        self._embedded_buttons.append(embed_btn)
+        copy_btn = ttk.Button(run_group, text="⧉ Copy", command=lambda: self._copy_command(cmd_var))
+        copy_btn.pack(side="left", padx=6)
+        _Tooltip(copy_btn, "Copy the resolved command line to the clipboard")
 
-        btn_row2 = ttk.Frame(right)
-        btn_row2.pack(anchor="w", pady=(0, 2))
-        ttk.Button(
-            btn_row2, text="Send Ctrl+C",
+        control_group = ttk.LabelFrame(groups_row2, text="Control", padding=6)
+        control_group.pack(side="left", anchor="n", padx=(0, 6))
+        ctrlc_btn = ttk.Button(
+            control_group, text="Ctrl+C", state=embedded_state,
             command=lambda: self._send_ctrl_c(tactic),
-        ).pack(side="left")
-        ttk.Button(
-            btn_row2, text="Force Kill",
+        )
+        ctrlc_btn.pack(side="left")
+        _Tooltip(ctrlc_btn, "Send SIGINT to the embedded session (graceful stop)")
+        self._embedded_buttons.append(ctrlc_btn)
+        kill_btn = ttk.Button(
+            control_group, text="■ Force Kill", style="Danger.TButton", state=embedded_state,
             command=lambda: self._force_kill(tactic),
-        ).pack(side="left", padx=6)
-        ttk.Button(
-            btn_row2, text="Save PNG Snapshot",
+        )
+        kill_btn.pack(side="left", padx=6)
+        _Tooltip(kill_btn, "SIGKILL the embedded session -- use if Ctrl+C doesn't respond")
+        self._embedded_buttons.append(kill_btn)
+        snap_btn = ttk.Button(
+            control_group, text="▣ Snapshot", state=embedded_state,
             command=lambda: self._save_png_snapshot(tactic),
-        ).pack(side="left", padx=6)
+        )
+        snap_btn.pack(side="left", padx=6)
+        _Tooltip(snap_btn, "Save a PNG of the embedded terminal's current buffer")
+        self._embedded_buttons.append(snap_btn)
 
-        btn_row3 = ttk.Frame(right)
-        btn_row3.pack(anchor="w", pady=(0, 6))
-        ttk.Button(
-            btn_row3, text="Run Against Target List...",
+        report_group = ttk.LabelFrame(groups_row3, text="Reporting", padding=6)
+        report_group.pack(side="left", anchor="n")
+        queue_btn = ttk.Button(
+            report_group, text="☰ Target List...", state=embedded_state,
             command=lambda: self._open_target_queue_dialog(tactic, listbox, cmd_var),
-        ).pack(side="left")
-        ttk.Button(
-            btn_row3, text="Stop Queue",
+        )
+        queue_btn.pack(side="left")
+        _Tooltip(queue_btn, "Run the selected tool against a list/CIDR of targets, one at a time")
+        self._embedded_buttons.append(queue_btn)
+        stopq_btn = ttk.Button(
+            report_group, text="Stop Queue",
             command=lambda: self._stop_queue(tactic),
-        ).pack(side="left", padx=6)
-        ttk.Button(
-            btn_row3, text="Bundle Report (log + snapshots)",
+        )
+        stopq_btn.pack(side="left", padx=6)
+        _Tooltip(stopq_btn, "Stop queuing further targets (a run already in progress keeps going)")
+        bundle_btn = ttk.Button(
+            report_group, text="▤ Bundle Report",
             command=lambda: self._bundle_report(tactic),
-        ).pack(side="left", padx=6)
+        )
+        bundle_btn.pack(side="left", padx=6)
+        _Tooltip(bundle_btn, "Zip this tab's log entries + PNG snapshots into one report file")
 
-        ttk.Label(right, text="Embedded terminal (click inside, then type to follow along; "
-                               "PageUp/PageDown to scroll history):").pack(anchor="w")
+        ttk.Label(
+            right, style="Muted.TLabel",
+            text="Embedded terminal -- click inside, then type to follow along; "
+                 "PageUp/PageDown to scroll history:",
+        ).pack(anchor="w")
         term_frame = ttk.Frame(right)
         term_frame.pack(fill="both", expand=True)
         term_text = tk.Text(
-            term_frame, height=14, bg="#0c0c0c", fg="#00ff46",
-            insertbackground="#00ff46", font=("DejaVu Sans Mono", 10),
-            state="disabled", wrap="none",
+            term_frame, height=14, bg=PALETTE["term_bg"], fg=PALETTE["term_fg"],
+            insertbackground=PALETTE["term_fg"], font=(MONO_FONT_FAMILY, 10),
+            state="disabled", wrap="none", relief="flat", borderwidth=0,
         )
         term_text.pack(side="left", fill="both", expand=True)
         term_scroll = ttk.Scrollbar(term_frame, orient="vertical", command=term_text.yview)
@@ -1203,8 +1721,12 @@ class ToolkitApp(tk.Tk):
         # the widget's own font metrics), so a session started in this tab
         # uses the pane's actual size instead of a hardcoded 100x28, and
         # live-resizes a running session when the window/pane is resized.
-        def on_configure(event, tactic_id=tactic.tactic_id, widget=term_text):
-            fnt = tkfont.Font(font=widget.cget("font"))
+        # v5 CHANGED: build the Font once per tab. v4 constructed a new
+        # tkfont.Font on EVERY <Configure> event -- dozens per second while
+        # dragging the window edge, times 14 tabs.
+        term_font = tkfont.Font(font=term_text.cget("font"))
+
+        def on_configure(event, tactic_id=tactic.tactic_id, fnt=term_font):
             char_w = max(fnt.measure("0"), 1)
             char_h = max(fnt.metrics("linespace"), 1)
             cols = max(event.width // char_w, 10)
@@ -1232,6 +1754,30 @@ class ToolkitApp(tk.Tk):
                 session.scroll(-5)
                 self._redraw_terminal(self.terminal_widgets[tactic_id], session)
                 return "break"
+            # v5 NEW: terminal-style clipboard keys. v4 treated Ctrl+Shift+C
+            # as Ctrl+C (sent SIGINT to the running tool) and Ctrl+Shift+V
+            # as ^V, so there was no way to copy output or paste a command/
+            # password into the pane.
+            ctrl, shift = bool(event.state & 0x4), bool(event.state & 0x1)
+            if ctrl and shift and event.keysym in ("C", "c"):
+                try:
+                    text = self.terminal_widgets[tactic_id].get("sel.first", "sel.last")
+                    self.clipboard_clear()
+                    self.clipboard_append(text)
+                except tk.TclError:
+                    pass   # nothing selected
+                return "break"
+            if (ctrl and shift and event.keysym in ("V", "v")) or \
+                    (shift and event.keysym == "Insert"):
+                if session.is_running():
+                    try:
+                        pasted = self.clipboard_get()
+                    except tk.TclError:
+                        pasted = ""
+                    if pasted:
+                        session.send_keys(
+                            pasted.replace("\r\n", "\n").replace("\n", "\r").encode("utf-8"))
+                return "break"
             if not session.is_running():
                 return "break"
             data = self._tk_event_to_bytes(event)
@@ -1246,7 +1792,10 @@ class ToolkitApp(tk.Tk):
             sel = listbox.curselection()
             if not sel:
                 return
-            tool = tactic.tools[sel[0]]
+            index_map = self._tab_tool_index_map.get(tactic.tactic_id, [])
+            if sel[0] >= len(index_map):
+                return   # v6: stale selection event from a filter change mid-flight
+            tool = tactic.tools[index_map[sel[0]]]
             self._tab_current_tool[tactic.tactic_id] = tool
             desc_text.config(state="normal")
             desc_text.delete("1.0", "end")
@@ -1260,8 +1809,8 @@ class ToolkitApp(tk.Tk):
         # target_var.trace_add() (see ToolkitApp.__init__ for why).
         self._tab_refreshers[tactic.tactic_id] = on_select
 
+        populate_listbox()   # v6: builds the initial (unfiltered) row->tool map
         if tactic.tools:
-            listbox.selection_set(0)
             on_select()
 
     def _refresh_active_tab(self):
@@ -1299,10 +1848,14 @@ class ToolkitApp(tk.Tk):
     def _refresh_command_preview(self, tool: Tool, cmd_var: tk.StringVar):
         target = self.target_var.get()
         try:
-            argv = self._build_argv(tool, target if target else "<target>", self._safe(target) if target else "<target>")
+            argv = self._build_argv(
+                tool, target if target else "<target>",
+                self._safe(target) if target else "<target>",
+                chroot_active=bool(self.chroot_path),   # v6: see _build_argv
+            )
             cmd_var.set(" ".join(shlex.quote(a) for a in argv))
-        except ValueError:
-            cmd_var.set("<unbalanced quotes in target>")
+        except ValueError as exc:
+            cmd_var.set(f"<invalid target: {exc}>")   # v5: say WHY
 
     @staticmethod
     def _safe(s: str) -> str:
@@ -1314,7 +1867,8 @@ class ToolkitApp(tk.Tk):
         return cleaned[:80]
 
     @staticmethod
-    def _build_argv(tool: Tool, target: str, target_safe: str) -> list:
+    def _build_argv(tool: Tool, target: str, target_safe: str,
+                     chroot_active: bool = False) -> list:
         """Resolve a tool's command template against the user's target
         string into a safe argv list -- never through a shell string.
 
@@ -1330,10 +1884,30 @@ class ToolkitApp(tk.Tk):
         Raises ValueError if the template or the target string has
         unbalanced quoting, which callers surface to the user instead of
         letting a malformed command launch silently wrong.
+
+        chroot_active (v6 NEW): when True, argv[0] is left as the tool's
+        canonical binary name (never substituted for a host-resolved alt
+        name -- see resolve_binary()). A chroot target's filesystem is
+        what the chrooted process actually execs against, and
+        resolve_binary() only ever probes the HOST's $PATH; substituting
+        a host-only alt name (e.g. "impacket-psexec", found via the
+        host's Impacket package) into argv[0] could point the chrooted
+        command at a name that doesn't exist inside that chroot at all,
+        even though the canonical name (e.g. "psexec.py") does.
         """
         template_tokens = shlex.split(tool.template)  # may raise ValueError
         argv = []
         for tok in template_tokens:
+            if tok == "{target}" and not tool.target_is_argv and target.startswith("-"):
+                # v5 NEW (option injection): a simple-target tool receives
+                # the target as ONE argv element, so "--script=..." /
+                # "-iL" / "--datadir=..." typed (or loaded from a queue
+                # file) as a "target" was handed to the tool as an OPTION.
+                # Hosts, URLs and paths never start with "-". Argv-mode
+                # tools are exempt (their target field IS options).
+                raise ValueError(
+                    f"target {target!r} starts with '-' and would be read "
+                    f"as an option by {tool.binary}")
             if tok == "{target}" and tool.target_is_argv:
                 if target:
                     argv.extend(shlex.split(target))  # may raise ValueError
@@ -1351,6 +1925,14 @@ class ToolkitApp(tk.Tk):
                 # {target} wasn't the WHOLE token -- caught by this file's
                 # own smoke test using a template like "echo x={target}".
                 argv.append(tok.replace("{target}", target).replace("{target_safe}", target_safe))
+        # v5 NEW: launch the name that exists on this box (impacket-psexec
+        # for psexec.py, nxc for netexec, ...). tool.binary stays canonical
+        # for logging/redaction. v6 CHANGED: never when chrooting -- see
+        # the chroot_active note in this method's docstring.
+        if argv and argv[0] == tool.binary and not chroot_active:
+            resolved = resolve_binary(tool)
+            if resolved:
+                argv[0] = resolved
         return argv
 
     def _copy_command(self, cmd_var: tk.StringVar):
@@ -1372,9 +1954,13 @@ class ToolkitApp(tk.Tk):
         if not sel:
             messagebox.showinfo(APP_TITLE, "Select a tool first.")
             return None, None
-        tool = tactic.tools[sel[0]]
+        index_map = self._tab_tool_index_map.get(tactic.tactic_id, [])
+        if sel[0] >= len(index_map):
+            messagebox.showinfo(APP_TITLE, "Select a tool first.")
+            return None, None
+        tool = tactic.tools[index_map[sel[0]]]
 
-        if not shutil.which(tool.binary) and not self.chroot_path:
+        if resolve_binary(tool) is None and not self.chroot_path:
             messagebox.showerror(
                 APP_TITLE,
                 f"'{tool.binary}' is not on $PATH. Install it "
@@ -1395,7 +1981,10 @@ class ToolkitApp(tk.Tk):
 
         target_safe = self._safe(target)
         try:
-            argv = self._build_argv(tool, target, target_safe)
+            argv = self._build_argv(
+                tool, target, target_safe,
+                chroot_active=bool(self.chroot_path),   # v6: see _build_argv
+            )
         except ValueError as exc:
             messagebox.showerror(
                 APP_TITLE,
@@ -1423,7 +2012,11 @@ class ToolkitApp(tk.Tk):
         ]
 
         try:
-            subprocess.Popen(term_argv)
+            # v5 CHANGED: own session + no stdin, so the external terminal
+            # isn't tied to the GUI's process group / controlling terminal
+            # (closing the GUI from a shell no longer HUPs it).
+            subprocess.Popen(term_argv, start_new_session=True,
+                             stdin=subprocess.DEVNULL)
         except OSError as exc:
             messagebox.showerror(APP_TITLE, f"Failed to launch terminal: {exc}")
             return
@@ -1436,18 +2029,34 @@ class ToolkitApp(tk.Tk):
 
     # -- embedded terminal (pyte + pty, optional chroot) -------------------
     def _run_embedded(self, tactic: Tactic, listbox: tk.Listbox, cmd_var: tk.StringVar,
-                       target_override: str = None):
+                       target_override: str = None) -> bool:
+        """Returns True iff a new session was started. (v5: v4 returned
+        None on every path, so the target queue could not tell a failed
+        launch from a started one and silently stalled forever.)"""
         if pty is None or pyte is None:
             messagebox.showerror(
                 APP_TITLE,
                 "Embedded terminals need the 'pyte' package (POSIX pty is "
                 "built in). Install with: pip install pyte",
             )
-            return
+            return False
 
         tool, argv = self._resolve_argv(tactic, listbox, target_override=target_override)
         if tool is None:
-            return
+            return False
+
+        # v5 CHANGED: validate the chroot setting BEFORE touching a running
+        # session. v4 terminated the tab's running tool first and only then
+        # discovered it couldn't start the replacement (chroot set, not
+        # root) -- the user lost a live job for nothing.
+        if self.chroot_path and os.geteuid() != 0:
+            messagebox.showerror(
+                APP_TITLE,
+                "A chroot path is set but this process is not root -- "
+                "os.chroot() requires root. Restart the GUI with sudo, or "
+                "clear the chroot path in File > Set Chroot Path.",
+            )
+            return False
 
         cmd_str = " ".join(shlex.quote(a) for a in argv)
         cmd_var.set(cmd_str)
@@ -1459,20 +2068,11 @@ class ToolkitApp(tk.Tk):
                 "A command is already running in this tab's embedded "
                 "terminal. Stop it and start the new one?",
             ):
-                return
+                return False
             existing.terminate()  # blocks briefly (join, timeout=1s) so the
                                    # new pty below can't collide with the
                                    # old session's fd -- see terminate()'s
                                    # own comment for the race it closes.
-
-        if self.chroot_path and os.geteuid() != 0:
-            messagebox.showerror(
-                APP_TITLE,
-                "A chroot path is set but this process is not root -- "
-                "os.chroot() requires root. Restart the GUI with sudo, or "
-                "clear the chroot path in File > Set Chroot Path.",
-            )
-            return
 
         cols, rows = self.terminal_sizes.get(tactic.tactic_id, (TERM_COLS, TERM_ROWS))
         try:
@@ -1483,10 +2083,10 @@ class ToolkitApp(tk.Tk):
             )
         except RuntimeError as exc:
             messagebox.showerror(APP_TITLE, str(exc))
-            return
-        except OSError as exc:
+            return False
+        except (OSError, subprocess.SubprocessError) as exc:   # v5: + SubprocessError
             messagebox.showerror(APP_TITLE, f"Failed to start terminal session: {exc}")
-            return
+            return False
 
         self.terminal_sessions[tactic.tactic_id] = session
         # Clear the pane immediately so a re-run doesn't briefly show the
@@ -1495,6 +2095,7 @@ class ToolkitApp(tk.Tk):
         self._redraw_terminal(self.terminal_widgets[tactic.tactic_id], session)
         target_for_log = target_override if target_override is not None else self.target_var.get().strip()
         self.logger.log(tactic.name, tool.name, argv, target_for_log, tool_binary=tool.binary)
+        return True
 
     def _send_ctrl_c(self, tactic: Tactic):
         session = self.terminal_sessions.get(tactic.tactic_id)
@@ -1590,10 +2191,18 @@ class ToolkitApp(tk.Tk):
                 return
             if warnings:
                 messagebox.showwarning(APP_TITLE, "\n".join(warnings))
+            running = self.terminal_sessions.get(tactic.tactic_id)
+            extra = ""
+            if running is not None and running.is_running():
+                # v5 NEW: the queue's first run silently replaced whatever
+                # was running in the tab (target_override skips the usual
+                # "stop it?" prompt) -- say so up front.
+                extra = ("\n\nA command is currently running in this tab; "
+                         "it will be stopped to start the queue.")
             if not messagebox.askyesno(
                 APP_TITLE,
                 f"Run the selected tool against {len(targets)} target(s), "
-                f"one at a time, in this tab's embedded terminal?",
+                f"one at a time, in this tab's embedded terminal?{extra}",
             ):
                 return
             top.destroy()
@@ -1638,30 +2247,54 @@ class ToolkitApp(tk.Tk):
 
         target = state["targets"][state["index"]]
         state["index"] += 1
-        self._run_embedded(tactic, listbox, cmd_var, target_override=target)
+        if not self._run_embedded(tactic, listbox, cmd_var, target_override=target):
+            # v5 CHANGED (bug fix): a launch that failed (tool missing,
+            # target rejected, pty error) started no session, so nothing
+            # would ever finish and re-trigger _advance_queue_by_id: the
+            # queue sat in self._queues forever, half-done and silent.
+            # Abort it explicitly and say where it stopped.
+            self._queues.pop(tactic_id, None)
+            messagebox.showwarning(
+                APP_TITLE,
+                f"Target queue for {tactic.name} aborted: could not start "
+                f"{target!r} (target {state['index']} of "
+                f"{len(state['targets'])}).",
+            )
 
     def _find_listbox(self, tactic_id: str):
         term_widget = self.terminal_widgets.get(tactic_id)
         if term_widget is None:
             return None
         # Walk up from the embedded-terminal widget to the tab frame, then
-        # find the sibling listbox -- avoids keeping a second parallel
+        # find the descendant listbox -- avoids keeping a second parallel
         # tactic_id -> listbox registry in sync with _tab_refreshers.
         frame = term_widget
         while frame is not None and not isinstance(frame.master, ttk.Notebook):
             frame = frame.master
         if frame is None:
             return None
-        for child in frame.winfo_children():
-            for grandchild in child.winfo_children():
-                if isinstance(grandchild, tk.Listbox):
-                    return grandchild
+        # v6 CHANGED: recursive descendant search, not a fixed two-level
+        # (child -> grandchild) walk. The v6 search/filter box added one
+        # more level of nesting around the listbox (left -> list_frame ->
+        # listbox, where it used to be left -> listbox directly), which
+        # silently broke the old fixed-depth walk -- found auditing this
+        # method against the actual v6 layout, not a bug in v5.
+        stack = list(frame.winfo_children())
+        while stack:
+            widget = stack.pop()
+            if isinstance(widget, tk.Listbox):
+                return widget
+            stack.extend(widget.winfo_children())
         return None
 
     def _stop_queue(self, tactic: Tactic):
         if tactic.tactic_id in self._queues:
             del self._queues[tactic.tactic_id]
-            messagebox.showinfo(APP_TITLE, f"Target queue for {tactic.name} stopped.")
+            messagebox.showinfo(
+                APP_TITLE,
+                f"Target queue for {tactic.name} stopped (no further targets "
+                f"will start). A run already in progress is left running -- "
+                f"use Send Ctrl+C / Force Kill to stop it.")
         else:
             messagebox.showinfo(APP_TITLE, "No target queue running in this tab.")
 
@@ -1680,7 +2313,7 @@ class ToolkitApp(tk.Tk):
             )
             return
 
-        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        REPORT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_name = self._safe(tactic.name)
         zip_path = REPORT_DIR / f"report_{tactic.tactic_id}_{safe_name}_{stamp}.zip"
@@ -1716,15 +2349,30 @@ class ToolkitApp(tk.Tk):
             "Home": b"\x1b[H",
             "End": b"\x1b[F",
             "Delete": b"\x1b[3~",
+            # v5 NEW: keys v4 silently dropped.
+            "Insert": b"\x1b[2~",
+            "ISO_Left_Tab": b"\x1b[Z",          # Shift+Tab
+            "F1": b"\x1bOP", "F2": b"\x1bOQ", "F3": b"\x1bOR", "F4": b"\x1bOS",
+            "F5": b"\x1b[15~", "F6": b"\x1b[17~", "F7": b"\x1b[18~",
+            "F8": b"\x1b[19~", "F9": b"\x1b[20~", "F10": b"\x1b[21~",
+            "F11": b"\x1b[23~", "F12": b"\x1b[24~",
         }
         keysym = event.keysym
         if keysym in special:
             return special[keysym]
-        # Ctrl+<letter> -> control code (Ctrl+C, Ctrl+D, etc.)
-        if event.state & 0x4 and len(keysym) == 1 and keysym.isalpha():
-            return bytes([ord(keysym.upper()) - 64])
+        ctrl, shift = bool(event.state & 0x4), bool(event.state & 0x1)
+        # Ctrl+<letter> -> control code (Ctrl+C, Ctrl+D, etc.). v5: not when
+        # Shift is also held -- Ctrl+Shift+<letter> is the terminal-app
+        # shortcut space (copy/paste, handled by the caller), not ^<letter>.
+        if ctrl and len(keysym) == 1 and keysym.isalpha():
+            return b"" if shift else bytes([ord(keysym.upper()) - 64])
         if event.char:
-            return event.char.encode("utf-8", errors="ignore")
+            data = event.char.encode("utf-8", errors="ignore")
+            # v5 NEW: Alt+<key> -> ESC prefix (readline's Alt+b/Alt+f/Alt+d,
+            # msfconsole/bash word motion). state bit 0x8 = Mod1 (Alt).
+            if event.state & 0x8:
+                data = b"\x1b" + data
+            return data
         return b""
 
 

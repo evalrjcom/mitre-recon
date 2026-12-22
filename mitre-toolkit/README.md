@@ -37,6 +37,11 @@ so you can follow output without alt-tabbing.
   against a whole list, and **Copy Command** to clipboard.
 - Safe argv handling throughout: `shlex.split()`/`shlex.quote()`, **never**
   `shell=True`, never shell string-concatenation.
+- **Dark, consistent UI** — one theme across every widget (tool list,
+  embedded terminal, dialogs), a header bar with live distro/terminal-
+  emulator status, a per-tab tool search/filter box, grouped + tooltipped
+  action buttons, and a running-indicator marker on any tab with a live
+  embedded session.
 
 ## Run
 
@@ -45,7 +50,7 @@ so you can follow output without alt-tabbing.
 sudo apt install python3-tk
 pip install --break-system-packages pyte Pillow   # optional: embedded terminal + PNG snapshots
 
-python3 mitre_toolkit_v4.py
+python3 mitre_toolkit_v6.py
 ```
 
 `pyte`/`Pillow` are optional — missing either only disables that specific
@@ -54,9 +59,10 @@ still works. If your distro's `python3-tk` only binds to a specific Python
 minor version (e.g. `python3.12`), run the script with that interpreter.
 
 The script creates `~/mitre_toolkit_sessions/` for logs and snapshots, and
-`~/.mitre_toolkit_v4.json` to remember your terminal emulator and chroot
-path between runs (falls back through `.mitre_toolkit_v3.json` /
-`v2.json` / `v1.json` if you're upgrading from an earlier version).
+`~/.mitre_toolkit_v6.json` to remember your terminal emulator and chroot
+path between runs (falls back through `.mitre_toolkit_v5.json` /
+`v4.json` / `v3.json` / `v2.json` / `v1.json` if you're upgrading from an
+earlier version).
 
 ## Safety, scope, and legal notes
 
